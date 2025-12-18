@@ -138,6 +138,9 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
       child_map.insert(&child.name, child);
     }
 
+    // Track if this is a StringValue type (for text element reconstruction logic)
+    let mut is_string_value_type = false;
+
     if t.base_class == "OpenXmlLeafTextElement" {
       for attr in &t.attributes {
         attributes.push(attr);
@@ -150,6 +153,24 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
         .unwrap(),
       );
 
+      // Add variable to accumulate text parts (text + entity references) only for StringValue types
+      // Enum types and other simple types (like DoubleValue, Int32Value) don't need reconstruction
+      let is_enum_type = gen_context.enum_type_enum_map.get(first_name).is_some();
+      is_string_value_type = if !is_enum_type {
+        let simple_type_str = simple_type_mapping(first_name);
+        simple_type_str == "StringValue"
+      } else {
+        false
+      };
+      if is_string_value_type {
+        field_declaration_list.push(
+          parse2(quote! {
+            let mut xml_content_parts = Vec::<String>::new();
+          })
+          .unwrap(),
+        );
+      }
+
       field_ident_list.push(
         parse2(quote! {
           xml_content
@@ -157,7 +178,16 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
         .unwrap(),
       );
 
-      loop_match_arm_list.push(gen_simple_child_match_arm(first_name, gen_context));
+      loop_match_arm_list.push(gen_simple_child_match_arm(
+        first_name,
+        gen_context,
+        is_string_value_type,
+      ));
+      // Add match arm for GeneralRef events to handle entity references like &lt; and &gt;
+      // Only for StringValue types
+      if is_string_value_type {
+        loop_match_arm_list.push(gen_general_ref_match_arm());
+      }
     } else if t.base_class == "OpenXmlLeafElement" {
       for attr in &t.attributes {
         attributes.push(attr);
@@ -370,6 +400,28 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
           .unwrap(),
         );
 
+        // Add variable to accumulate text parts for derived text elements
+        // Only for StringValue types, not enum types or other simple types
+        let base_first_name = &base_class_type.name[0..base_class_type.name.find('/').unwrap()];
+        let is_derived_enum_type = gen_context
+          .enum_type_enum_map
+          .get(base_first_name)
+          .is_some();
+        let is_derived_string_value = if !is_derived_enum_type {
+          let simple_type_str = simple_type_mapping(base_first_name);
+          simple_type_str == "StringValue"
+        } else {
+          false
+        };
+        if is_derived_string_value {
+          field_declaration_list.push(
+            parse2(quote! {
+              let mut xml_content_parts = Vec::<String>::new();
+            })
+            .unwrap(),
+          );
+        }
+
         field_ident_list.push(
           parse2(quote! {
             xml_content
@@ -409,8 +461,26 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
 
       if t.children.is_empty() && base_class_type.base_class == "OpenXmlLeafTextElement" {
         let base_first_name = &base_class_type.name[0..base_class_type.name.find('/').unwrap()];
+        let is_derived_enum_type = gen_context
+          .enum_type_enum_map
+          .get(base_first_name)
+          .is_some();
+        let is_derived_string_value = if !is_derived_enum_type {
+          let simple_type_str = simple_type_mapping(base_first_name);
+          simple_type_str == "StringValue"
+        } else {
+          false
+        };
 
-        loop_match_arm_list.push(gen_simple_child_match_arm(base_first_name, gen_context));
+        loop_match_arm_list.push(gen_simple_child_match_arm(
+          base_first_name,
+          gen_context,
+          is_derived_string_value,
+        ));
+        // Add match arm for GeneralRef events for derived text elements (StringValue types only)
+        if is_derived_string_value {
+          loop_match_arm_list.push(gen_general_ref_match_arm());
+        }
       }
     } else {
       panic!("{t:?}");
@@ -568,6 +638,49 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
       )
     }
 
+    // Build reconstruction code conditionally for StringValue types only
+    // Also handle derived types with OpenXmlLeafTextElement base class
+    let is_derived_text_element = t.is_derived
+      && gen_context
+        .type_name_type_map
+        .get(&t.name[0..t.name.find('/').unwrap() + 1])
+        .map(|bt| bt.base_class == "OpenXmlLeafTextElement")
+        .unwrap_or(false);
+    let is_derived_string_value = if is_derived_text_element {
+      let base_class_type = gen_context
+        .type_name_type_map
+        .get(&t.name[0..t.name.find('/').unwrap() + 1])
+        .unwrap();
+      let base_first_name = &base_class_type.name[0..base_class_type.name.find('/').unwrap()];
+      let is_derived_enum = gen_context
+        .enum_type_enum_map
+        .get(base_first_name)
+        .is_some();
+      if !is_derived_enum {
+        let simple_type_str = simple_type_mapping(base_first_name);
+        simple_type_str == "StringValue"
+      } else {
+        false
+      }
+    } else {
+      false
+    };
+    let end_event_reconstruction_code = if is_string_value_type || is_derived_string_value {
+      quote! {
+        // Reconstruct text content from accumulated parts (text + entity references)
+        // This handles cases where angle brackets are escaped as &lt; and &gt;
+        if !xml_content_parts.is_empty() {
+          let reconstructed_text = xml_content_parts.join("");
+          xml_content = Some(reconstructed_text);
+          xml_content_parts.clear();
+        }
+      }
+    } else {
+      quote! {
+        // No reconstruction needed for enum types - enum types use from_bytes()
+      }
+    };
+
     let deserialize_inner_fn: ItemFn = parse2(quote! {
       pub(crate) fn deserialize_inner<'de, R: crate::common::XmlReader<'de>>(
         xml_reader: &mut R,
@@ -587,6 +700,7 @@ pub fn gen_deserializers(schema: &OpenXmlSchema, gen_context: &GenContext) -> To
               #( #loop_match_arm_list )*
               quick_xml::events::Event::End(e) => match e.name().as_ref() {
                 #prefix_type_name_literal | #type_name_literal => {
+                  #end_event_reconstruction_code
                   break;
                 }
                 _ => (),
@@ -773,7 +887,11 @@ fn gen_child_match_arm(
   }
 }
 
-fn gen_simple_child_match_arm(first_name: &str, gen_context: &GenContext) -> Arm {
+fn gen_simple_child_match_arm(
+  first_name: &str,
+  gen_context: &GenContext,
+  is_string_value: bool,
+) -> Arm {
   if let Some(e) = gen_context.enum_type_enum_map.get(first_name) {
     let simple_type_name: Type = parse_str(&format!(
       "crate::schemas::{}::{}",
@@ -795,8 +913,26 @@ fn gen_simple_child_match_arm(first_name: &str, gen_context: &GenContext) -> Arm
       parse_str(&format!("crate::schemas::simple_type::{simple_type_str}")).unwrap();
 
     parse2(match simple_type_str {
+      "StringValue" => {
+        if is_string_value {
+          quote! {
+            quick_xml::events::Event::Text(t) => {
+              // Accumulate text parts - we'll reconstruct the full text when we encounter
+              // the End event, combining text with entity references (like &lt; and &gt;)
+              let decoded = t.decode()?;
+              xml_content_parts.push(decoded.to_string());
+            }
+          }
+        } else {
+          quote! {
+            quick_xml::events::Event::Text(t) => {
+              xml_content = Some(t.decode()?.to_string());
+            }
+          }
+        }
+      }
       "Base64BinaryValue" | "DateTimeValue" | "DecimalValue" | "HexBinaryValue"
-      | "IntegerValue" | "SByteValue" | "StringValue" => quote! {
+      | "IntegerValue" | "SByteValue" => quote! {
         quick_xml::events::Event::Text(t) => {
           xml_content = Some(t.decode()?.to_string());
         }
@@ -816,6 +952,29 @@ fn gen_simple_child_match_arm(first_name: &str, gen_context: &GenContext) -> Arm
     })
     .unwrap()
   }
+}
+
+fn gen_general_ref_match_arm() -> Arm {
+  parse2(quote! {
+    quick_xml::events::Event::GeneralRef(e) => {
+      // Handle XML entity references like &lt;, &gt;, &amp;, etc.
+      // These are emitted as separate events when parsing text content
+      let entity_bytes = e.as_ref();
+      let entity = String::from_utf8_lossy(entity_bytes);
+      match entity.as_ref() {
+        "lt" => xml_content_parts.push("<".to_string()),
+        "gt" => xml_content_parts.push(">".to_string()),
+        "amp" => xml_content_parts.push("&".to_string()),
+        "quot" => xml_content_parts.push("\"".to_string()),
+        "apos" => xml_content_parts.push("'".to_string()),
+        _ => {
+          // Unknown entity, keep as &entity;
+          xml_content_parts.push(format!("&{};", entity));
+        }
+      }
+    }
+  })
+  .unwrap()
 }
 
 fn gen_field_match_arm(attr: &OpenXmlSchemaTypeAttribute, gen_context: &GenContext) -> Arm {

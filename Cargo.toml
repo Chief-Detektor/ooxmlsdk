@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ooxmlsdk", "crates/ooxmlsdk-build", "examples/*"]
+members = ["crates/ooxmlsdk", "crates/ooxmlsdk-build", "examples/*", "test_quick_xml"]
 
 [workspace.package]
 version = "0.3.0"

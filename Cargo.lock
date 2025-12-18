@@ -1004,6 +1004,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_angle_brackets"
+version = "0.3.0"
+dependencies = [
+ "ooxmlsdk",
+]
+
+[[package]]
+name = "test_quick_xml"
+version = "0.3.0"
+dependencies = [
+ "quick-xml 0.38.0",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
